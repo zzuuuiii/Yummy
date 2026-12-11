@@ -1,0 +1,128 @@
+# Builds Yummy on GitHub, signs it with the Yummy certificate and publishes a release.
+# By hand: Actions > Release > Run workflow. Builds the version in App/Info.plist; publishes if "publish" is ticked.
+# With "beta" ticked it becomes a pre-release "<version>-beta.<n>" from the chosen branch, which the app only
+# offers to people already running a beta. Final releases stay "latest".
+#
+# Secrets: SIGNING_CERTIFICATE (base64 of the .p12) and SIGNING_PASSWORD. Every release must be signed with the
+# same certificate: installed copies only accept updates from it, and it keeps the Screen Recording permission.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release
+        type: boolean
+        default: false
+      beta:
+        description: Beta (pre-release, only offered to people who run a beta)
+        type: boolean
+        default: false
+      notes:
+        description: Release notes
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: xcode-27
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ inputs.publish }}
+      BETA: ${{ inputs.beta }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Signing certificate
+        env:
+          CERT: ${{ secrets.SIGNING_CERTIFICATE }}
+          PASS: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "$CERT" ] || { echo "SIGNING_CERTIFICATE is missing"; exit 1; }
+          K="$RUNNER_TEMP/signing.keychain-db"
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "" "$K"
+          security set-keychain-settings "$K"
+          security unlock-keychain -p "" "$K"
+          security import "$RUNNER_TEMP/cert.p12" -k "$K" -P "$PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$K" >/dev/null
+          rm "$RUNNER_TEMP/cert.p12"
+          ID=$(security find-identity -p codesigning "$K" | awk '/"Yummy"/ {print $2; exit}')
+          [ -n "$ID" ] || { echo "no Yummy certificate in SIGNING_CERTIFICATE"; exit 1; }
+          echo "YUMMY_KEYCHAIN=$K" >> "$GITHUB_ENV"
+          echo "YUMMY_IDENTITY=$ID" >> "$GITHUB_ENV"
+          echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
+
+      - name: Version
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          base = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", "App/Info.plist"],
+                                capture_output=True, text=True).stdout.strip()
+          tags = [t["tagName"] for t in json.loads(subprocess.run(["gh", "release", "list", "--limit", "100", "--json", "tagName"],
+                                                                  capture_output=True, text=True).stdout or "[]")]
+          if os.environ.get("BETA") == "true":
+              n = 1 + sum(1 for t in tags if t.startswith(f"v{base}-beta."))
+              version = f"{base}-beta.{n}"
+          else:
+              version = base
+              if f"v{version}" in tags:
+                  raise SystemExit(f"v{version} is out already: raise CFBundleShortVersionString in App/Info.plist")
+          notes = os.environ.get("NOTES") or f"Yummy {version}"
+          if os.environ.get("BETA") == "true":
+              notes = "Beta: for trying out, may still have bugs. Betas update to the next beta and then to the final version.\n\n" + notes
+          notes += ("\n\nInstall: open Yummy.dmg and drag Yummy to Applications. First launch: System Settings → Privacy & Security → Open Anyway."
+                    " From then on Yummy updates itself in the background.")
+          open("notes.md", "w").write(notes)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"version={version}\n")
+          print("version", version)
+          PY
+
+      - name: Build
+        run: |
+          /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${{ steps.plan.outputs.version }}" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Set CFBundleVersion $((100 + GITHUB_RUN_NUMBER))" App/Info.plist
+          ./build.sh --no-install
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          APP="$BUILD_DIR/Yummy.app"
+          codesign --verify --deep --strict "$APP"
+          codesign -d -r- "$APP" 2>&1 | grep -q 'certificate leaf' || { echo "not signed with the certificate"; exit 1; }
+          lipo -archs "$APP/Contents/MacOS/Yummy" | grep -q x86_64
+          lipo -archs "$APP/Contents/MacOS/Yummy" | grep -q arm64
+          # reads text from a rendered image
+          "$APP/Contents/MacOS/Yummy" --settings "$RUNNER_TEMP/settings.png"
+          "$APP/Contents/MacOS/Yummy" --ocr "$RUNNER_TEMP/settings.png" | tee "$RUNNER_TEMP/ocr.txt"
+          grep -q "Yummy" "$RUNNER_TEMP/ocr.txt"
+          # the disk image holds the app
+          M="$RUNNER_TEMP/mnt"; mkdir -p "$M"
+          hdiutil attach "$BUILD_DIR/Yummy.dmg" -nobrowse -readonly -mountpoint "$M" >/dev/null
+          test -d "$M/Yummy.app"; codesign --verify --strict "$M/Yummy.app"
+          hdiutil detach "$M" -force >/dev/null
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yummy-${{ steps.plan.outputs.version }}
+          path: ${{ runner.temp }}/build/Yummy.dmg
+          retention-days: 7
+
+      - name: Publish
+        if: env.PUBLISH == 'true'
+        run: |
+          gh release create "v${{ steps.plan.outputs.version }}" "$BUILD_DIR/Yummy.dmg" \
+            --title "Yummy ${{ steps.plan.outputs.version }}" --notes-file notes.md --target "$GITHUB_SHA" \
+            $([ "$BETA" = true ] && echo "--prerelease --latest=false")
+
+      - name: Clean up
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true

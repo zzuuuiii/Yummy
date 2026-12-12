@@ -11,7 +11,7 @@
 
 <p align="center">
   Copy text you can’t select.<br>
-  From images, videos, scanned PDFs, error dialogs, screen sharing and handwriting.
+  A native Mac app for text in images, videos, scanned PDFs, error dialogs, screen sharing and handwriting.
 </p>
 
 <p align="center">
@@ -26,6 +26,8 @@
 </p>
 
 Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>2</kbd>, drag over any text on the screen, paste. Yummy runs entirely on your Mac and nothing is uploaded.
+
+**Feels like part of macOS.** Yummy uses the system’s own screenshot selection, so it works exactly like taking a screenshot. Its settings look like System Settings with Liquid Glass, it follows light and dark mode and the system language, and it has no account, no ads and no window in your way. Built with Apple’s own frameworks (AppKit, SwiftUI, Vision and the on-device Apple Intelligence model), nothing else.
 
 ## What it does
 

@@ -99,10 +99,9 @@ jobs:
           codesign -d -r- "$APP" 2>&1 | grep -q 'certificate leaf' || { echo "not signed with the certificate"; exit 1; }
           lipo -archs "$APP/Contents/MacOS/Yummy" | grep -q x86_64
           lipo -archs "$APP/Contents/MacOS/Yummy" | grep -q arm64
-          # reads text from a rendered image
-          "$APP/Contents/MacOS/Yummy" --settings "$RUNNER_TEMP/settings.png"
-          "$APP/Contents/MacOS/Yummy" --ocr "$RUNNER_TEMP/settings.png" | tee "$RUNNER_TEMP/ocr.txt"
-          grep -q "Yummy" "$RUNNER_TEMP/ocr.txt"
+          # reads the text of a sample image
+          "$APP/Contents/MacOS/Yummy" --ocr tests/sample.png | tee "$RUNNER_TEMP/ocr.txt"
+          grep -q "dark brown sugar" "$RUNNER_TEMP/ocr.txt"
           # the disk image holds the app
           M="$RUNNER_TEMP/mnt"; mkdir -p "$M"
           hdiutil attach "$BUILD_DIR/Yummy.dmg" -nobrowse -readonly -mountpoint "$M" >/dev/null

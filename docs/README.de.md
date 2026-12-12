@@ -11,7 +11,7 @@
 
 <p align="center">
   Text kopieren, den man nicht markieren kann.<br>
-  Aus Bildern, Videos, gescannten PDFs, Fehlermeldungen, Bildschirmfreigaben und Handschrift.
+  Eine native Mac-App für Text in Bildern, Videos, gescannten PDFs, Fehlermeldungen, Bildschirmfreigaben und Handschrift.
 </p>
 
 <p align="center">
@@ -26,6 +26,8 @@
 </p>
 
 <kbd>⇧</kbd><kbd>⌘</kbd><kbd>2</kbd> drücken, einen Rahmen um Text auf dem Bildschirm ziehen, einsetzen. Yummy läuft komplett auf deinem Mac, nichts wird hochgeladen.
+
+**Fühlt sich an wie ein Teil von macOS.** Yummy nutzt die Bereichsauswahl des Systems, es geht also genau wie ein Bildschirmfoto. Die Einstellungen sehen aus wie die Systemeinstellungen mit Liquid Glass, Yummy folgt Hell und Dunkel und der Systemsprache und hat kein Konto, keine Werbung und kein Fenster, das im Weg ist. Gebaut nur mit Apples eigenen Frameworks (AppKit, SwiftUI, Vision und dem Apple-Intelligence-Modell auf dem Gerät).
 
 ## Was es kann
 

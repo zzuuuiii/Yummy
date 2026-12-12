@@ -19,10 +19,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="images/settings-dark.png">
-    <img src="images/settings-light.png" width="440" alt="Yummy settings">
-  </picture>
+  <img src="images/demo.gif" width="720" alt="Yummy: drag over the text in a photo, paste it into TextEdit">
 </p>
 
 Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>2</kbd>, drag over any text on the screen, paste. Yummy runs entirely on your Mac and nothing is uploaded.
@@ -66,3 +63,5 @@ Needs Xcode 26 or later. Without a certificate the app is signed ad hoc. Release
 ## License
 
 GPL-3.0
+
+Photo in the demo: National Park Service, public domain.

@@ -19,10 +19,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../images/settings-dark.png">
-    <img src="../images/settings-light.png" width="440" alt="Einstellungen von Yummy">
-  </picture>
+  <img src="../images/demo.gif" width="720" alt="Yummy: Rahmen um den Text in einem Foto ziehen, in TextEdit einsetzen">
 </p>
 
 <kbd>⇧</kbd><kbd>⌘</kbd><kbd>2</kbd> drücken, einen Rahmen um Text auf dem Bildschirm ziehen, einsetzen. Yummy läuft komplett auf deinem Mac, nichts wird hochgeladen.
@@ -66,3 +63,5 @@ Braucht Xcode 26 oder neuer. Ohne Zertifikat wird die App ad hoc signiert. Verö
 ## Lizenz
 
 GPL-3.0
+
+Foto in der Demo: National Park Service, gemeinfrei.

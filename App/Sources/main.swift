@@ -118,7 +118,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Started at login: stay in the background.
         let event = NSAppleEventManager.shared().currentAppleEvent
         let atLogin = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-        let byHand = event?.eventID == kAEOpenApplication && !atLogin
+        let updated = CommandLine.arguments.contains("--updated")
+        let byHand = event?.eventID == kAEOpenApplication && !atLogin && !updated
         if byHand || !defaults.bool(forKey: Key.introShown) {
             defaults.set(true, forKey: Key.introShown)
             SettingsWindow.shared.show()
@@ -227,12 +228,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func updateStatusItem() {
         if defaults.bool(forKey: Key.menuBarIcon) {
             guard statusItem == nil else { return }
-            let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-            // A letter with a text cursor, like the app icon
-            let image = NSImage(systemSymbolName: "character.cursor.ibeam", accessibilityDescription: appName)
-                ?? NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: appName)
-            image?.isTemplate = true
-            s.button?.image = image
+            // Variable length: as wide as the cookie plus the system's usual padding, not a wider square
+            let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            s.button?.image = MenuBarIcon.image()
             s.button?.toolTip = appName
             s.menu = buildStatusMenu()
             statusItem = s

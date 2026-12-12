@@ -258,10 +258,11 @@ enum Updater {
         try? fm.removeItem(at: stage)
         tool("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", app.path])
         guard relaunch else { return }
-        // waits until this process has quit, then opens the new version in the background (-g: no window)
+        // waits until this process has quit, then opens the new version in the background.
+        // --updated: the new version stays hidden instead of showing its settings like a start by hand.
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -g \"$0\"", app.path]
+        p.arguments = ["-c", "while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -g \"$0\" --args --updated", app.path]
         try? p.run()
         NSApp.terminate(nil)
     }

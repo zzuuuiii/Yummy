@@ -97,7 +97,8 @@ final class HUD {
                 else { self.panel.animator().setFrame(outside, display: true) }
             }, completionHandler: {
                 MainActor.assumeIsolated {
-                    if self.generation == current { self.panel.orderOut(nil) }
+                    // the picture is let go once it is out of sight
+                    if self.generation == current { self.panel.orderOut(nil); self.picture.layer?.contents = nil }
                 }
             })
         }

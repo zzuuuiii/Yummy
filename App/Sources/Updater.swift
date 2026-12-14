@@ -28,11 +28,16 @@ enum Updater {
     private static var answer = false
     /// set by the app: nothing is being captured or recognized and no window is open
     @MainActor static var idle: () -> Bool = { true }
+    /// set by the app: the settings window is open, so the new version opens it again (behind other windows)
+    @MainActor static var windowOpen: () -> Bool = { false }
 
     private static var stage: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        return caches.appendingPathComponent("\(Bundle.main.bundleIdentifier ?? appName)/Update", isDirectory: true)
+        // .noindex: macOS must not register the waiting copy (it would show up twice in "Open With")
+        return caches.appendingPathComponent("\(Bundle.main.bundleIdentifier ?? appName)/Update.noindex", isDirectory: true)
     }
+    /// where 1.0 and 1.0.1 kept the waiting copy
+    private static var oldStage: URL { stage.deletingLastPathComponent().appendingPathComponent("Update", isDirectory: true) }
     private static var staged: URL { stage.appendingPathComponent("\(appName).app") }
 
     /// version waiting in `stage` to be swapped in, nil if none
@@ -55,6 +60,7 @@ enum Updater {
     /// Daily check woken by the system (energy efficient, also after sleep). Also right after launch if one is due.
     @MainActor static func scheduleAutomaticChecks() {
         scheduler?.invalidate(); scheduler = nil
+        try? FileManager.default.removeItem(at: oldStage)
         guard UserDefaults.standard.bool(forKey: Key.autoUpdate) else { return }
         if ready != nil { installWhenIdle() }
         checkIfDue()
@@ -110,6 +116,8 @@ enum Updater {
             guard canReplaceItself, let dmg = release.dmg else {
                 finish()
                 if !asked, UserDefaults.standard.string(forKey: skippedKey) == release.version { return }
+                // found quietly while Yummy is in use: asked again at the next check instead of interrupting
+                if !asked, !idle() { return }
                 offerDownloadPage(release.version, release.page, manual: asked)
                 return
             }
@@ -140,8 +148,11 @@ enum Updater {
         guard let json, json["tag_name"] is String else { return nil }
         let asset = (json["assets"] as? [[String: Any]] ?? []).first { ($0["name"] as? String) == "\(appName).dmg" }
         let digest = (asset?["digest"] as? String).flatMap { $0.hasPrefix("sha256:") ? String($0.dropFirst(7)).lowercased() : nil }
+        // only from GitHub itself
+        let dmg = (asset?["browser_download_url"] as? String).flatMap(URL.init(string:))
+            .flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil }
         return Release(version: tagVersion(json),
-                       dmg: (asset?["browser_download_url"] as? String).flatMap(URL.init(string:)),
+                       dmg: dmg,
                        digest: digest,
                        page: (json["html_url"] as? String).flatMap(URL.init(string:)))
     }
@@ -159,14 +170,15 @@ enum Updater {
               (response as? HTTPURLResponse)?.statusCode == 200
         else { return L("Der Download ist abgebrochen.", "The download stopped.") }
         defer { try? FileManager.default.removeItem(at: file) }
-        // GitHub publishes a SHA-256 for every file: the download must match it
-        if let digest, sha256(file) != digest { return damaged }
+        // GitHub publishes a SHA-256 for every file: the download must match it (without one, there is no telling
+        // whether the file is complete)
+        guard let digest, sha256(file) == digest else { return damaged }
 
         let fm = FileManager.default
         let mount = fm.temporaryDirectory.appendingPathComponent("\(appName)-Update-\(UUID().uuidString)", isDirectory: true)
         try? fm.createDirectory(at: mount, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: mount) }
-        guard tool("/usr/bin/hdiutil", ["attach", file.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path])
+        guard tool("/usr/bin/hdiutil", ["attach", file.path, "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-mountpoint", mount.path])
         else { return damaged }
         defer { tool("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
 
@@ -177,15 +189,18 @@ enum Updater {
         else { return damaged }
         try? fm.removeItem(at: stage)
         try? fm.createDirectory(at: stage, withIntermediateDirectories: true)
-        guard tool("/usr/bin/ditto", [app.path, staged.path]),
-              tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path])
+        // Copied and checked under another name first: if Yummy quits halfway, no half-copied app is installed
+        let part = stage.appendingPathComponent("\(appName)-part.app")
+        guard tool("/usr/bin/ditto", [app.path, part.path]),
+              tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", part.path])
         else { try? fm.removeItem(at: stage); return damaged }
-        guard sameSigner(staged) else {
+        guard sameSigner(part) else {
             try? fm.removeItem(at: stage)
             return L("Die geladene Version ist nicht richtig signiert und wurde nicht installiert.",
                      "The downloaded version is not signed correctly and was not installed.")
         }
-        tool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged.path])
+        tool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", part.path])
+        guard (try? fm.moveItem(at: part, to: staged)) != nil else { try? fm.removeItem(at: stage); return damaged }
         return nil
     }
 
@@ -253,6 +268,8 @@ enum Updater {
     @MainActor static func install(relaunch: Bool) {
         guard ready != nil, canReplaceItself else { return }
         let fm = FileManager.default, app = Bundle.main.bundleURL
+        // Checked again right before: the waiting copy must still be whole and signed like this one
+        guard sameSigner(staged) else { try? fm.removeItem(at: stage); return }
         // in one step, the old version removed directly (not through the Trash)
         guard (try? fm.replaceItemAt(app, withItemAt: staged, backupItemName: nil, options: [])) != nil else { return }
         try? fm.removeItem(at: stage)
@@ -260,9 +277,11 @@ enum Updater {
         guard relaunch else { return }
         // waits until this process has quit, then opens the new version in the background.
         // --updated: the new version stays hidden instead of showing its settings like a start by hand.
+        // --window: the settings were open and left alone; they come back where they were, behind other windows.
+        let args = windowOpen() ? "--updated --window" : "--updated"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -g \"$0\" --args --updated", app.path]
+        p.arguments = ["-c", "while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -g \"$0\" --args \(args)", app.path]
         try? p.run()
         NSApp.terminate(nil)
     }

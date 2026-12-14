@@ -191,7 +191,8 @@ enum Recognizer {
         }
         // A line cut in half at the edge can make Vision drop the whole block, including the lines that are
         // fully visible. Then read each text area Vision sees on its own; a cut line is not one of them.
-        if lines.isEmpty, !boxes.isEmpty {
+        // (Not for a busy picture with dozens of shapes: each area costs a full recognition.)
+        if lines.isEmpty, !boxes.isEmpty, boxes.count <= 24 {
             lines = boxes.flatMap { readArea($0.boundingBox, in: image, detectLanguage: detectLanguage) }
         }
         let pieces: [Piece] = lines.compactMap { c in
@@ -467,23 +468,27 @@ enum Recognizer {
 
     // MARK: Loading
 
-    /// Pages of a PDF, rendered at about 200 dpi (ImageIO would give 72 dpi, too small to read well)
-    static func pdfPages(at url: URL, limit: Int = 30) -> [CGImage]? {
-        guard let doc = CGPDFDocument(url as CFURL), doc.numberOfPages > 0 else { return nil }
-        return (1...min(doc.numberOfPages, limit)).compactMap { n -> CGImage? in
-            guard let page = doc.page(at: n) else { return nil }
-            let box = page.getBoxRect(.cropBox)
-            let scale = min(200.0 / 72.0, 4096 / max(box.width, box.height))
-            let w = Int(box.width * scale), h = Int(box.height * scale)
-            guard w > 0, h > 0, let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                                   space: CGColorSpaceCreateDeviceRGB(),
-                                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-            ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-            ctx.scaleBy(x: scale, y: scale)
-            ctx.translateBy(x: -box.minX, y: -box.minY)
-            ctx.drawPDFPage(page)
-            return ctx.makeImage()
-        }
+    /// A page of a PDF, rendered at about 200 dpi (ImageIO would give 72 dpi, too small to read well)
+    static func pdfPage(_ doc: CGPDFDocument, number n: Int) -> CGImage? {
+        guard let page = doc.page(at: n) else { return nil }
+        let box = page.getBoxRect(.cropBox)
+        guard box.width > 0, box.height > 0 else { return nil }
+        // Pages turned in the document (scans often are) are read the way they are shown
+        let angle = ((Int(page.rotationAngle) % 360) + 360) % 360
+        let turned = angle == 90 || angle == 270
+        let pw = turned ? box.height : box.width, ph = turned ? box.width : box.height
+        let scale = min(200.0 / 72.0, 4096 / max(box.width, box.height))
+        let w = Int(pw * scale), h = Int(ph * scale)
+        guard w > 0, h > 0, let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                               space: CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: pw / 2, y: ph / 2)
+        ctx.rotate(by: -CGFloat(angle) * .pi / 180)
+        ctx.translateBy(x: -box.width / 2 - box.minX, y: -box.height / 2 - box.minY)
+        ctx.drawPDFPage(page)
+        return ctx.makeImage()
     }
 
     /// Image file to CGImage, large files downsampled (Vision gains nothing above about 4000 px)

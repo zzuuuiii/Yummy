@@ -97,6 +97,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var history: [String] = []
     /// The saved shortcut could not be registered (another app uses it); shown in the settings
     var shortcutTaken = false
+    /// when Yummy last stopped being the active app
+    var inactiveSince = Date()
 
     func applicationDidFinishLaunching(_ note: Notification) {
         defaults.register(defaults: [Key.keepLineBreaks: false, Key.sound: CaptureSound.paper.rawValue,
@@ -108,10 +110,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkey = Hotkey { [weak self] in self?.capture() }
         registerShortcutAtLaunch()
         setUpLoginItemOnce()
-        // Updates swap in only while nothing is being captured or recognized and the settings are closed
+        // Updates swap in only while nothing is being captured or recognized, no menu, dialog or open panel is
+        // in use (the restart would close it under the pointer), and the settings are closed or left alone for
+        // half an hour in the background (otherwise a window kept open would hold back every update)
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { self.inactiveSince = Date() }
+        }
+        Updater.windowOpen = { SettingsWindow.shared.isOpen }
         Updater.idle = { [weak self] in
             guard let self else { return false }
-            return !self.busy && self.lastDelivered >= self.lastStarted && SettingsWindow.shared.window?.isVisible != true
+            let settingsInUse = SettingsWindow.shared.isOpen
+                && (NSApp.isActive || Date().timeIntervalSince(self.inactiveSince) < 30 * 60)
+            return !self.busy && self.lastDelivered >= self.lastStarted && !settingsInUse
+                && NSApp.modalWindow == nil && RunLoop.current.currentMode == .default
         }
         Updater.scheduleAutomaticChecks()
         // Opened by hand (Finder, Spotlight, Launchpad) or the very first time: show the window.
@@ -123,6 +134,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if byHand || !defaults.bool(forKey: Key.introShown) {
             defaults.set(true, forKey: Key.introShown)
             SettingsWindow.shared.show()
+        } else if updated && CommandLine.arguments.contains("--window") {
+            SettingsWindow.shared.showBehind()
         }
         // macOS prepares the recognition model once per app (about 20 s after an install or update).
         // Doing it quietly in the background keeps the first capture fast.
@@ -408,9 +421,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Recognition runs in a short-lived helper process (this executable with --ocr):
     /// the background app stays small in memory, and a problem in Vision cannot take it down.
-    /// sound: a capture from the screen. One sound only: the capture sound if text was found, the low one if not.
-    /// The result usually arrives within a quarter of a second; if not, the capture sound comes anyway
-    /// so the click does not go unanswered.
+    /// One sound only: the capture sound if text was found, the low one if not. Images from the clipboard or a file
+    /// get it too. sound: a capture from the screen, whose result usually arrives within a quarter of a second;
+    /// if not, the capture sound comes anyway so the click does not go unanswered.
     var soundPending = false
     /// Captures are numbered; a slow one (handwriting) that finishes after a newer one is not delivered,
     /// so the clipboard always holds the latest capture
@@ -427,27 +440,34 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 CaptureSound.current.play()
             }
         }
-        // The captured area, for the optional thumbnail
-        var rect = NSRect(x: 0, y: 0, width: 600, height: 600)
-        let thumbnail = defaults.bool(forKey: Key.thumbnail)
-            ? NSImage(contentsOf: file)?.cgImage(forProposedRect: &rect, context: nil, hints: nil) : nil
+        // The captured area, for the optional thumbnail: scaled down, not the whole capture kept in memory
+        let thumbnail = defaults.bool(forKey: Key.thumbnail) ? Self.thumbnail(of: file) : nil
         var arguments = ["--ocr", file.path, "--json"]
         if defaults.bool(forKey: Key.keepLineBreaks) { arguments.append("--lines") }
         Task.detached(priority: .userInitiated) {
-            let data = Helper.run(arguments, qos: .userInitiated, timeout: 45)
+            // A screen capture takes well under a second; a PDF with many pages may need minutes
+            let data = Helper.run(arguments, qos: .userInitiated, timeout: temporary ? 45 : 300)
             if temporary { try? FileManager.default.removeItem(at: file) }
             let result = data.flatMap(Recognition.init(json:)) ?? Recognition(kind: .nothing, string: "")
             await MainActor.run {
                 guard number > self.lastDelivered else { return }
                 self.lastDelivered = number
-                self.deliver(result, thumbnail: thumbnail)
+                self.deliver(result, thumbnail: thumbnail, screen: sound)
             }
         }
     }
 
-    func deliver(_ result: Recognition, thumbnail: CGImage?) {
-        let soundDue = soundPending
-        soundPending = false
+    static func thumbnail(of file: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 720] as CFDictionary)
+    }
+
+    func deliver(_ result: Recognition, thumbnail: CGImage?, screen: Bool) {
+        // From the screen: only if the early sound has not played yet. From a file or the clipboard: always.
+        let soundDue = screen ? soundPending : true
+        if screen { soundPending = false }
         if soundDue && result.kind != .nothing { CaptureSound.current.play() }
         guard result.kind != .nothing else {
             // No message on the screen, a short low sound instead (VoiceOver gets the words)
@@ -556,15 +576,34 @@ extension Array {
 let arguments = CommandLine.arguments
 if let i = arguments.firstIndex(of: "--ocr"), i + 1 < arguments.count {
     let url = URL(fileURLWithPath: arguments[i + 1])
+    let keepLineBreaks = arguments.contains("--lines")
     // A PDF: every page (up to 30), separated by a blank line
-    let pages = url.pathExtension.lowercased() == "pdf" ? Recognizer.pdfPages(at: url) : nil
-    guard let images = pages ?? Recognizer.image(at: url).map({ [$0] }), !images.isEmpty else {
+    let pdf = url.pathExtension.lowercased() == "pdf" ? CGPDFDocument(url as CFURL).flatMap { $0.numberOfPages > 0 ? $0 : nil } : nil
+    let single = pdf == nil ? Recognizer.image(at: url) : nil
+    guard pdf != nil || single != nil else {
         if arguments.contains("--json") { print(Recognition(kind: .nothing, string: "").json) }
         FileHandle.standardError.write("Cannot read image\n".data(using: .utf8)!); exit(1)
     }
     let start = Date()
-    let results = MainActor.assumeIsolated {
-        images.map { Recognizer.recognizeWaiting($0, keepLineBreaks: arguments.contains("--lines")) }
+    let results: [Recognition]
+    if let pdf, pdf.numberOfPages > 1 {
+        // Several pages: each one rendered only when it is read, a few at a time on all cores (a 30 page
+        // document otherwise holds every page image in memory and takes over a minute)
+        let count = min(pdf.numberOfPages, 30)
+        nonisolated(unsafe) var pages = [Recognition](repeating: Recognition(kind: .nothing, string: ""), count: count)
+        let lock = NSLock(), slots = DispatchSemaphore(value: 4)   // four pages at once keeps memory in check
+        DispatchQueue.concurrentPerform(iterations: count) { n in
+            slots.wait(); defer { slots.signal() }
+            autoreleasepool {
+                guard let image = Recognizer.pdfPage(pdf, number: n + 1) else { return }
+                let r = Recognizer.visionPass(image, keepLineBreaks: keepLineBreaks).recognition
+                lock.lock(); pages[n] = r; lock.unlock()
+            }
+        }
+        results = pages
+    } else {
+        let image = pdf.flatMap { Recognizer.pdfPage($0, number: 1) } ?? single
+        results = image.map { image in MainActor.assumeIsolated { [Recognizer.recognizeWaiting(image, keepLineBreaks: keepLineBreaks)] } } ?? []
     }
     let found = results.filter { $0.kind != .nothing }
     let r = found.count == 1 ? found[0]

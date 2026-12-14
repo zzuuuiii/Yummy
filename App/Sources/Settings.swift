@@ -20,6 +20,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         w.makeKeyAndOrderFront(nil)
     }
 
+    /// Open on screen or in the Dock
+    var isOpen: Bool { window?.isVisible == true || window?.isMiniaturized == true }
+
+    /// After an update: the window that was open comes back without coming to the front
+    func showBehind() {
+        let w = window ?? makeWindow()
+        window = w
+        NSApp.setActivationPolicy(.regular)
+        w.orderBack(nil)
+    }
+
     /// Translucent like Queet: the window buttons have the title bar to themselves, the name sits
     /// below them on the same left edge as the cards
     func makeWindow() -> NSWindow {
@@ -188,7 +199,7 @@ struct ShortcutRecorder: View {
         observers = [
             center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { stop() } },
-            center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { _ in
+            center.addObserver(forName: NSWindow.willCloseNotification, object: SettingsWindow.shared.window, queue: .main) { _ in
                 MainActor.assumeIsolated { stop() } },
         ]
     }

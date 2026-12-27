@@ -4,18 +4,14 @@
 #   ./build.sh --no-install    build only (folder: $BUILD_DIR, default build.noindex)
 # Every build also creates the disk image in the build folder.
 #
-# Signing: SIGN_IDENTITY (certificate name or SHA-1) and optionally SIGN_KEYCHAIN pick the certificate, otherwise the
-# app is signed ad hoc. With a fixed certificate macOS keeps the app's permissions after a rebuild, and installed
-# copies can tell a real update. Locally these can be set in local.sh (not in the repository).
+# Signing: see scripts/sign.sh. Without a certificate the app is signed ad hoc.
 set -euo pipefail
 cd "${0:A:h}"
 
 # app.conf can change these
 ARCHS=(arm64 x86_64)     # processors
 SWIFT_FLAGS=() LINK=()   # for swiftc
-SIGN_FLAGS=()            # for codesign
 INTENTS=no               # yes: the app has actions for Shortcuts, Spotlight and Siri
-ZIP=no                   # yes: also create a ZIP (for an updater that uses it)
 OPEN=yes OPEN_ARGS=()    # start the app after installing it, and how
 after_compile() { :; }   # gets the path of the app, before it is signed
 after_install() { :; }
@@ -67,19 +63,9 @@ if [[ $INTENTS == yes ]]; then
 fi
 after_compile "$APP"
 
-K=(); [[ -n ${SIGN_KEYCHAIN:-} ]] && K=(--keychain "$SIGN_KEYCHAIN")
-codesign --force $SIGN_FLAGS -s "${SIGN_IDENTITY:--}" $K "$APP"
-codesign --verify --strict "$APP"
+scripts/sign.sh "$APP"
 echo "built: $APP"
-[[ $ZIP == yes ]] && ditto -c -k --keepParent "$APP" "$B/$NAME.zip"
-
-# Disk image: app, arrow to /Applications and a note about the first launch (layout in dmg/)
-DMGBUILD=$(command -v dmgbuild || true)
-if [[ -z $DMGBUILD ]]; then
-  python3 -m venv "$B/venv" && "$B/venv/bin/pip" install -q dmgbuild==1.6.5
-  DMGBUILD="$B/venv/bin/dmgbuild"
-fi
-"$DMGBUILD" -s dmg/settings.py -D app="$APP" "$NAME" "$B/$NAME.dmg" >/dev/null
+scripts/dmg.sh "$APP"
 echo "disk image: $B/$NAME.dmg"
 # The build copy must not show up as a second app under "Open With", in Shortcuts or in the Services menu
 $LSREGISTER -u "$APP" 2>/dev/null || true

@@ -1,13 +1,17 @@
 # Builds Yummy on GitHub, signs it with the Yummy certificate and publishes a release.
-# By hand: Actions > Release > Run workflow. Builds the version in App/Info.plist; publishes if "publish" is ticked.
+# By hand: Actions > Release > Run workflow. Builds the version in Resources/Info.plist; publishes if "publish" is ticked.
 # With "beta" ticked it becomes a pre-release "<version>-beta.<n>" from the chosen branch, which the app only
 # offers to people already running a beta. Final releases stay "latest".
+# Changes on main and pull requests are only built and checked, without the certificate.
 #
 # Secrets: SIGNING_CERTIFICATE (base64 of the .p12) and SIGNING_PASSWORD. Every release must be signed with the
 # same certificate: installed copies only accept updates from it, and it keeps the Screen Recording permission.
 name: Release
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
     inputs:
       publish:
@@ -39,6 +43,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Signing certificate
+        if: github.event_name == 'workflow_dispatch'
         env:
           CERT: ${{ secrets.SIGNING_CERTIFICATE }}
           PASS: ${{ secrets.SIGNING_PASSWORD }}
@@ -55,16 +60,16 @@ jobs:
           rm "$RUNNER_TEMP/cert.p12"
           ID=$(security find-identity -p codesigning "$K" | awk '/"Yummy"/ {print $2; exit}')
           [ -n "$ID" ] || { echo "no Yummy certificate in SIGNING_CERTIFICATE"; exit 1; }
-          echo "YUMMY_KEYCHAIN=$K" >> "$GITHUB_ENV"
-          echo "YUMMY_IDENTITY=$ID" >> "$GITHUB_ENV"
-          echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
+          echo "SIGN_KEYCHAIN=$K" >> "$GITHUB_ENV"
+          echo "SIGN_IDENTITY=$ID" >> "$GITHUB_ENV"
 
       - name: Version
         id: plan
         run: |
+          echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
           python3 - <<'PY'
           import json, os, subprocess
-          base = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", "App/Info.plist"],
+          base = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", "Resources/Info.plist"],
                                 capture_output=True, text=True).stdout.strip()
           tags = [t["tagName"] for t in json.loads(subprocess.run(["gh", "release", "list", "--limit", "100", "--json", "tagName"],
                                                                   capture_output=True, text=True).stdout or "[]")]
@@ -73,8 +78,10 @@ jobs:
               version = f"{base}-beta.{n}"
           else:
               version = base
-              if f"v{version}" in tags:
-                  raise SystemExit(f"v{version} is out already: raise CFBundleShortVersionString in App/Info.plist")
+              if os.environ.get("PUBLISH") == "true" and os.environ["GITHUB_REF"] != "refs/heads/main":
+                  raise SystemExit("Final releases are only made from main")
+              if os.environ.get("PUBLISH") == "true" and f"v{version}" in tags:
+                  raise SystemExit(f"v{version} is out already: raise CFBundleShortVersionString in Resources/Info.plist")
           notes = os.environ.get("NOTES") or f"Yummy {version}"
           if os.environ.get("BETA") == "true":
               notes = "Beta: for trying out, may still have bugs. Betas update to the next beta and then to the final version.\n\n" + notes
@@ -88,27 +95,19 @@ jobs:
 
       - name: Build
         run: |
-          /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${{ steps.plan.outputs.version }}" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Set CFBundleVersion $((100 + GITHUB_RUN_NUMBER))" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${{ steps.plan.outputs.version }}" Resources/Info.plist
+          /usr/libexec/PlistBuddy -c "Set CFBundleVersion $((100 + GITHUB_RUN_NUMBER))" Resources/Info.plist
           ./build.sh --no-install
 
       - name: Test
         run: |
           set -euo pipefail
           APP="$BUILD_DIR/Yummy.app"
-          codesign --verify --deep --strict "$APP"
-          codesign -d -r- "$APP" 2>&1 | grep -q 'certificate leaf' || { echo "not signed with the certificate"; exit 1; }
-          lipo -archs "$APP/Contents/MacOS/Yummy" | grep -q x86_64
-          lipo -archs "$APP/Contents/MacOS/Yummy" | grep -q arm64
+          scripts/check.sh ${SIGN_IDENTITY:+--certificate}
           # reads the text of a sample image. Vision often finds nothing in GitHub's virtual Macs, so only a warning
-          # here; check it on a real Mac with: App/Yummy --ocr tests/sample.png
+          # here; check it on a real Mac with: Contents/MacOS/Yummy --ocr tests/sample.png
           "$APP/Contents/MacOS/Yummy" --ocr tests/sample.png | tee "$RUNNER_TEMP/ocr.txt" || true
           grep -q "dark brown sugar" "$RUNNER_TEMP/ocr.txt" || echo "::warning::text recognition found nothing on this runner"
-          # the disk image holds the app
-          M="$RUNNER_TEMP/mnt"; mkdir -p "$M"
-          hdiutil attach "$BUILD_DIR/Yummy.dmg" -nobrowse -readonly -mountpoint "$M" >/dev/null
-          test -d "$M/Yummy.app"; codesign --verify --strict "$M/Yummy.app"
-          hdiutil detach "$M" -force >/dev/null
 
       - name: Keep the build
         uses: actions/upload-artifact@v7

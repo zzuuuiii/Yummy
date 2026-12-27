@@ -3,7 +3,7 @@ import AppKit
 // MARK: Menu bar icon
 //
 // The bitten cookie of the app icon as a template image, so it follows the menu bar's colour.
-// Outline taken from App/Icon.icon/Assets/Keks.svg (x, y from 0 to 1, y up).
+// Outline taken from Resources/Symbol.icon/Assets/Keks.svg (x, y from 0 to 1, y up).
 
 enum MenuBarIcon {
     private static let outline: [CGFloat] = [

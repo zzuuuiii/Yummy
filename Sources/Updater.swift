@@ -61,7 +61,8 @@ enum Updater {
     @MainActor static func scheduleAutomaticChecks() {
         scheduler?.invalidate(); scheduler = nil
         try? FileManager.default.removeItem(at: oldStage)
-        guard UserDefaults.standard.bool(forKey: Key.autoUpdate) else { return }
+        // Turned off: a version that is already loaded is not put in place either
+        guard UserDefaults.standard.bool(forKey: Key.autoUpdate) else { idleTimer?.invalidate(); idleTimer = nil; return }
         if ready != nil { installWhenIdle() }
         checkIfDue()
         let s = NSBackgroundActivityScheduler(identifier: (Bundle.main.bundleIdentifier ?? appName) + ".update")
@@ -139,7 +140,7 @@ enum Updater {
     struct Release { let version: String; let dmg: URL?; let digest: String?; let page: URL? }
 
     private static func fetch(_ request: URLRequest) async -> Release? {
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await Net.session.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         let parsed = try? JSONSerialization.jsonObject(with: data)
         let json = (parsed as? [String: Any]) ?? ((parsed as? [[String: Any]]) ?? [])
@@ -166,7 +167,7 @@ enum Updater {
     /// nil when the new app waits in `stage`, otherwise an error text
     private static func download(_ url: URL, version: String, digest: String?) async -> String? {
         let damaged = L("Die geladene Datei ist beschädigt.", "The downloaded file is damaged.")
-        guard let (file, response) = try? await URLSession.shared.download(for: URLRequest(url: url, timeoutInterval: 120)),
+        guard let (file, response) = try? await Net.session.download(for: URLRequest(url: url, timeoutInterval: 120)),
               (response as? HTTPURLResponse)?.statusCode == 200
         else { return L("Der Download ist abgebrochen.", "The download stopped.") }
         defer { try? FileManager.default.removeItem(at: file) }
@@ -264,7 +265,12 @@ enum Updater {
         if idle() { t.fire() }
     }
 
-    /// Also called when Yummy quits, so a waiting version is in place for the next start
+    /// When Yummy quits, a waiting version is put in place for the next start: with automatic updates,
+    /// or if it was asked for by hand
+    @MainActor static func installAtQuit() {
+        if UserDefaults.standard.bool(forKey: Key.autoUpdate) || idleTimer != nil { install(relaunch: false) }
+    }
+
     @MainActor static func install(relaunch: Bool) {
         guard ready != nil, canReplaceItself else { return }
         let fm = FileManager.default, app = Bundle.main.bundleURL
@@ -288,14 +294,19 @@ enum Updater {
 
     // MARK: Alerts
 
-    @MainActor private static func tell(_ title: String, _ text: String) {
+    /// Alerts run from the run loop, not from a task: one waiting there would hold back the shortcut and every result
+    @MainActor private static func ask(_ alert: @escaping @MainActor () -> Void) {
+        RunLoop.main.perform { MainActor.assumeIsolated(alert) }
+    }
+
+    @MainActor private static func tell(_ title: String, _ text: String) { ask {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert(); a.messageText = title; a.informativeText = text
         a.runModal()
-    }
+    } }
 
     /// Asked for by hand: the new version is ready
-    @MainActor private static func offerRestart(_ version: String) {
+    @MainActor private static func offerRestart(_ version: String) { ask {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = L("\(appName) \(version) ist bereit.", "\(appName) \(version) is ready.")
@@ -304,10 +315,10 @@ enum Updater {
         a.addButton(withTitle: L("Jetzt installieren", "Install Now"))
         a.addButton(withTitle: L("Später", "Later"))
         if a.runModal() == .alertFirstButtonReturn { install(relaunch: true) } else { installWhenIdle() }
-    }
+    } }
 
     /// Only where Yummy can't replace itself: the release page in the browser
-    @MainActor private static func offerDownloadPage(_ version: String, _ page: URL?, manual: Bool) {
+    @MainActor private static func offerDownloadPage(_ version: String, _ page: URL?, manual: Bool) { ask {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = L("\(appName) \(version) ist da.", "\(appName) \(version) is available.")
@@ -321,7 +332,7 @@ enum Updater {
         case .alertThirdButtonReturn: UserDefaults.standard.set(version, forKey: skippedKey)
         default: break
         }
-    }
+    } }
 
     /// "1.10" > "1.9", "1.9" > "1.9-beta.3", "1.9-beta.3" > "1.9-beta.2"
     static func newer(_ a: String, than b: String) -> Bool {

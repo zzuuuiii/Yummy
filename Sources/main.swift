@@ -100,12 +100,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// when Yummy last stopped being the active app
     var inactiveSince = Date()
 
+    /// Before a link such as yummy://clipboard that started Yummy is opened: it writes a new file
+    func applicationWillFinishLaunching(_ note: Notification) { removeLeftoverCaptures() }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         defaults.register(defaults: [Key.keepLineBreaks: false, Key.sound: CaptureSound.paper.rawValue,
                                      Key.thumbnail: false, Key.autoUpdate: true, Key.menuBarIcon: false,
                                      Key.openLinks: true])
         NSApp.mainMenu = buildMainMenu()
         updateStatusItem()
+        Net.removeOldFiles()
 
         hotkey = Hotkey { [weak self] in self?.capture() }
         registerShortcutAtLaunch()
@@ -143,13 +147,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = Helper.run(["--warm"], qos: .background, timeout: 120)
         }
         CaptureSound.preload()
-        removeLeftoverCaptures()
         // The same for Apple's on-device model (handwriting, formulas, symbols)
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { Transcriber.prewarm() }
     }
 
     /// A downloaded update waiting for an idle moment is put in place when Yummy quits
-    func applicationWillTerminate(_ note: Notification) { Updater.install(relaunch: false) }
+    func applicationWillTerminate(_ note: Notification) { Updater.installAtQuit() }
 
     // MARK: Menus
 
@@ -361,9 +364,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.capture() }
     }
 
-    func capture() {
-        guard !busy else { return }
-        guard CGPreflightScreenCaptureAccess() else { askForScreenRecording(); return }
+    /// `done` always gets an answer: the copied text, or nil if there is none
+    func capture(then done: (@MainActor @Sendable (String?) -> Void)? = nil) {
+        guard !busy else { done?(nil); return }
+        guard CGPreflightScreenCaptureAccess() else { done?(nil); askForScreenRecording(); return }
         busy = true
         // Load Apple's on-device model while the area is being selected, so handwriting is read without waiting
         Transcriber.prewarm()
@@ -374,16 +378,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // -x: no shutter sound (Yummy has its own), -o: no window shadow
         process.arguments = ["-i", "-x", "-o", "-t", "png", file.path]
         process.terminationHandler = { _ in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.captured(file) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.captured(file, then: done) } }
         }
-        do { try process.run() } catch { busy = false }
+        do { try process.run() } catch { busy = false; done?(nil) }
     }
 
-    func captured(_ file: URL) {
+    func captured(_ file: URL, then done: (@MainActor @Sendable (String?) -> Void)?) {
         busy = false
         // No file: the selection was cancelled, that needs no message
-        guard FileManager.default.fileExists(atPath: file.path) else { return }
-        recognize(file, temporary: true, sound: true)
+        guard FileManager.default.fileExists(atPath: file.path) else { done?(nil); return }
+        recognize(file, temporary: true, sound: true, then: done)
     }
 
     @objc func captureClipboard() {
@@ -429,7 +433,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// so the clipboard always holds the latest capture
     var lastStarted = 0, lastDelivered = 0
 
-    func recognize(_ file: URL, temporary: Bool, sound: Bool = false) {
+    func recognize(_ file: URL, temporary: Bool, sound: Bool = false, then done: (@MainActor @Sendable (String?) -> Void)? = nil) {
         lastStarted += 1
         let number = lastStarted
         if sound {
@@ -450,9 +454,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if temporary { try? FileManager.default.removeItem(at: file) }
             let result = data.flatMap(Recognition.init(json:)) ?? Recognition(kind: .nothing, string: "")
             await MainActor.run {
-                guard number > self.lastDelivered else { return }
+                guard number > self.lastDelivered else { done?(nil); return }
                 self.lastDelivered = number
                 self.deliver(result, thumbnail: thumbnail, screen: sound)
+                done?(result.kind == .nothing ? nil : result.string)
             }
         }
     }
@@ -579,35 +584,41 @@ if let i = arguments.firstIndex(of: "--ocr"), i + 1 < arguments.count {
     let keepLineBreaks = arguments.contains("--lines")
     // A PDF: every page (up to 30), separated by a blank line
     let pdf = url.pathExtension.lowercased() == "pdf" ? CGPDFDocument(url as CFURL).flatMap { $0.numberOfPages > 0 ? $0 : nil } : nil
-    let single = pdf == nil ? Recognizer.image(at: url) : nil
-    guard pdf != nil || single != nil else {
+    let parts = pdf == nil ? Recognizer.parts(of: url) : nil
+    let single = pdf == nil && parts == nil ? Recognizer.image(at: url) : nil
+    guard pdf != nil || parts != nil || single != nil else {
         if arguments.contains("--json") { print(Recognition(kind: .nothing, string: "").json) }
         FileHandle.standardError.write("Cannot read image\n".data(using: .utf8)!); exit(1)
     }
     let start = Date()
     let results: [Recognition]
-    if let pdf, pdf.numberOfPages > 1 {
-        // Several pages: each one rendered only when it is read, a few at a time on all cores (a 30 page
+    if let count = parts?.count ?? pdf.map({ min($0.numberOfPages, 30) }), count > 1 {
+        // Several pages (or parts of a very long image): each one rendered only when it is read, a few at a time on all cores (a 30 page
         // document otherwise holds every page image in memory and takes over a minute)
-        let count = min(pdf.numberOfPages, 30)
         nonisolated(unsafe) var pages = [Recognition](repeating: Recognition(kind: .nothing, string: ""), count: count)
         let lock = NSLock(), slots = DispatchSemaphore(value: 4)   // four pages at once keeps memory in check
         DispatchQueue.concurrentPerform(iterations: count) { n in
             slots.wait(); defer { slots.signal() }
             autoreleasepool {
-                guard let image = Recognizer.pdfPage(pdf, number: n + 1) else { return }
-                let r = Recognizer.visionPass(image, keepLineBreaks: keepLineBreaks).recognition
+                guard let image = parts?[n] ?? pdf.flatMap({ Recognizer.pdfPage($0, number: n + 1) }) else { return }
+                let first = Recognizer.visionPass(image, keepLineBreaks: keepLineBreaks)
+                let r = Recognizer.otherScript(image, keepLineBreaks: keepLineBreaks, first: first) ?? first.recognition
                 lock.lock(); pages[n] = r; lock.unlock()
             }
         }
         results = pages
     } else {
-        let image = pdf.flatMap { Recognizer.pdfPage($0, number: 1) } ?? single
+        let image = pdf.flatMap { Recognizer.pdfPage($0, number: 1) } ?? parts?.first ?? single
         results = image.map { image in MainActor.assumeIsolated { [Recognizer.recognizeWaiting(image, keepLineBreaks: keepLineBreaks)] } } ?? []
     }
     let found = results.filter { $0.kind != .nothing }
-    let r = found.count == 1 ? found[0]
-        : Recognition(kind: found.isEmpty ? .nothing : .text, string: found.map(\.string).joined(separator: "\n\n"))
+    // A sentence that goes on in the next part of a long image stays in one paragraph
+    let string = parts == nil ? found.map(\.string).joined(separator: "\n\n") : found.map(\.string).reduce("") { all, next in
+        if all.isEmpty { return next }
+        let goesOn = !keepLineBreaks && !Recognizer.endsSentence(all) && next.first?.isLowercase == true
+        return goesOn ? Recognizer.joinLines(all, next) : all + "\n" + next
+    }
+    let r = found.count == 1 ? found[0] : Recognition(kind: found.isEmpty ? .nothing : .text, string: string)
     print(arguments.contains("--json") ? r.json : r.string)
     FileHandle.standardError.write(String(format: "[%@, %.2f s, %@]\n", "\(r.kind)", Date().timeIntervalSince(start),
                                           Recognizer.languages.joined(separator: " ")).data(using: .utf8)!)

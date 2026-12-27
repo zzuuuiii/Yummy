@@ -59,18 +59,7 @@ enum Recognizer {
         // Text in another script (Japanese, Arabic, Korean …): Vision with the user's languages reads little or
         // nothing of it, although it sees the character shapes. A second pass with language detection reads it.
         // Kept only if it is sure and not longer than the shapes allow, so icons do not turn into characters.
-        let read = vision.filter { !$0.isWhitespace }.count
-        if !handwriting, !formula, first.characters >= 3, Double(read) < Double(first.characters) * 0.6 {
-            let second = visionPass(image, keepLineBreaks: keepLineBreaks, detectLanguage: true)
-            let found = second.recognition.string.filter { !$0.isWhitespace }.count
-            if second.confidence >= 0.6, found >= 2, found > read,
-               Double(found) <= Double(first.characters) * 1.25 + 2 {
-                if ProcessInfo.processInfo.environment["YUMMY_DEBUG"] != nil {
-                    FileHandle.standardError.write("detected language pass: \(found) characters\n".data(using: .utf8)!)
-                }
-                return second.recognition
-            }
-        }
+        if !formula, let other = otherScript(image, keepLineBreaks: keepLineBreaks, first: first) { return other }
         guard needsModel, first.characters > 0 || !empty else { return first.recognition }
         // How much of Vision's reading the model has to keep: nothing where Vision is lost, a lot where it was close
         let keep = handwriting ? 0 : garbled ? 0.4 : 0.6
@@ -89,6 +78,21 @@ enum Recognizer {
             if second.confidence > first.confidence { return second.recognition }
         }
         return first.recognition
+    }
+
+    /// The second pass with language detection, nil if the first one read enough or this one is not sure
+    static func otherScript(_ image: CGImage, keepLineBreaks: Bool, first: Pass) -> Recognition? {
+        guard first.recognition.kind != .code, first.handwriting < 0.25, first.characters >= 3 else { return nil }
+        let read = first.recognition.string.filter { !$0.isWhitespace }.count
+        guard Double(read) < Double(first.characters) * 0.6 else { return nil }
+        let second = visionPass(image, keepLineBreaks: keepLineBreaks, detectLanguage: true)
+        let found = second.recognition.string.filter { !$0.isWhitespace }.count
+        guard second.confidence >= 0.6, found >= 2, found > read,
+              Double(found) <= Double(first.characters) * 1.25 + 2 else { return nil }
+        if ProcessInfo.processInfo.environment["YUMMY_DEBUG"] != nil {
+            FileHandle.standardError.write("detected language pass: \(found) characters\n".data(using: .utf8)!)
+        }
+        return second.recognition
     }
 
     /// The model's text may not be longer than what Vision sees in the image: the character shapes it finds,
@@ -170,8 +174,16 @@ enum Recognizer {
         let shapes = VNDetectTextRectanglesRequest()
         shapes.reportCharacterBoxes = true
 
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do { try handler.perform([text, codes, scene, shapes]) } catch {
+        // Reading the text takes longest, the rest runs at the same time
+        let work: [[VNRequest]] = [[text], [codes, scene, shapes]]
+        var done = [false, false]
+        done.withUnsafeMutableBufferPointer { done in
+            let done = done
+            DispatchQueue.concurrentPerform(iterations: work.count) { i in
+                done[i] = (try? VNImageRequestHandler(cgImage: image, options: [:]).perform(work[i])) != nil
+            }
+        }
+        guard done.allSatisfy({ $0 }) else {
             return Pass(recognition: Recognition(kind: .nothing, string: ""), handwriting: 0, confidence: 0)
         }
         let handwriting = (scene.results ?? []).first(where: { $0.identifier == "handwriting" })?.confidence ?? 0
@@ -371,9 +383,12 @@ enum Recognizer {
             let prevEndsEarly = prev.rect.width < blockWidth * 0.75 && endsSentence(prev.text)
             let newBlock = prev.isTable || row.isTable
                 || gap > h * 0.75
-                || sizeChange > 0.3
+                // The box follows the letters: a line without g, p or capitals is lower in the same font. A line that
+                // starts in lower case goes on with the sentence and is hardly ever new text in another size.
+                || sizeChange > (row.text.first!.isLowercase ? 0.5 : 0.3)
                 || abs(row.rect.minX - prev.rect.minX) > h * 1.5
-                || startsListItem(row.text)
+                || (startsListItem(row.text) && !continuesWithDate(prev, row))
+                || (isLink(prev.text) && isLink(row.text))
                 || prevEndsEarly
             if newBlock {
                 out += "\n" + row.text
@@ -393,6 +408,9 @@ enum Recognizer {
         let code = lines.filter { l in
             if let c = l.last, "{};".contains(c) { return true }
             if l == "}" || l.hasPrefix("} ") { return true }
+            // A list of addresses keeps its lines too, but a link within a sentence does not make it code
+            if isLink(l) { return true }
+            let l = l.replacingOccurrences(of: "://", with: "")
             return marks.contains(where: { l.contains($0) })
         }
         return Double(code.count) / Double(lines.count) >= 0.5
@@ -435,6 +453,9 @@ enum Recognizer {
         var text = text
         let chars = Array(text.suffix(2))
         if chars.count == 2, chars[1] == "-" || chars[1] == "\u{00AD}", chars[0].isLetter, let first = next.first {
+            // "Ein-" + "und Ausgang": the hyphen stands for the missing word
+            let word = next.prefix { !$0.isWhitespace }
+            if ["und", "oder", "sowie", "bzw.", "and", "or"].contains(word) { return text + " " + next }
             if first.isLowercase { text.removeLast() }   // "Schutz-" + "gebiete" → "Schutzgebiete"
             return text + next                            // "Nord-" + "Süd" → "Nord-Süd"
         }
@@ -455,15 +476,44 @@ enum Recognizer {
             let marker = head[head.startIndex..<end]
             let after = s.index(after: end)
             let spaced = after < s.endIndex && s[after] == " "
+            if spaced, marker.count == 1, marker.first!.isLetter, s[end] == "." {
+                // "z. B.", "d. h.", "u. a.": an abbreviation, not item z
+                let rest = s[s.index(after: after)...].prefix(2)
+                if rest.count == 2, rest.first!.isLetter, rest.last == "." { return false }
+            }
             return spaced && (marker.allSatisfy(\.isNumber) || (marker.count == 1 && marker.first!.isLetter))
         }
         return false
     }
 
+    /// "… am" + "3. Mai um acht": a full line in the middle of a sentence, and the number is a day
+    static func continuesWithDate(_ prev: Row, _ row: Row) -> Bool {
+        let words = row.text.split(separator: " ", maxSplits: 2)
+        guard words.count >= 2, words[0].last == ".", words[0].dropLast().allSatisfy(\.isNumber) else { return false }
+        let month = words[1].trimmingCharacters(in: .punctuationCharacters)
+        return months.contains(month) && !endsSentence(prev.text) && !startsListItem(prev.text)
+            && prev.rect.width >= row.rect.width * 0.9 && leadsToDate(prev.text)
+    }
+
+    /// "Wir treffen uns am", "vom 3. bis", "am Montag," lead to a date, a heading above a list of dates does not
+    private static func leadsToDate(_ s: String) -> Bool {
+        if s.last == "," { return true }
+        let last = s.split(whereSeparator: \.isWhitespace).last.map { $0.lowercased() } ?? ""
+        return ["am", "vom", "bis", "ab", "seit", "zum", "der", "den", "dem", "des", "und", "oder", "dieser", "diesem", "diesen",
+                "nächsten", "kommenden", "vergangenen", "letzten"].contains(last)
+    }
+
+    private static let months: Set<String> = ["Januar", "Jänner", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
+        "September", "Oktober", "November", "Dezember", "Jan", "Feb", "Apr", "Jun", "Jul", "Aug", "Sep", "Sept", "Okt", "Nov", "Dez"]
+
+    /// The whole line is one address
+    static func isLink(_ s: String) -> Bool { s.contains("://") && !s.contains(where: \.isWhitespace) }
+
+    /// Scripts without spaces between words (Korean has them)
     static func isCJK(_ c: Character) -> Bool {
         guard let v = c.unicodeScalars.first?.value else { return false }
         return (0x3040...0x30FF).contains(v) || (0x3400...0x9FFF).contains(v)
-            || (0xAC00...0xD7AF).contains(v) || (0xF900...0xFAFF).contains(v) || (0xFF00...0xFFEF).contains(v)
+            || (0xF900...0xFAFF).contains(v) || (0xFF00...0xFFEF).contains(v)
     }
 
     // MARK: Loading
@@ -489,6 +539,59 @@ enum Recognizer {
         ctx.translateBy(x: -box.width / 2 - box.minX, y: -box.height / 2 - box.minY)
         ctx.drawPDFPage(page)
         return ctx.makeImage()
+    }
+
+    /// A very long image (screenshot of a whole page) in parts from top to bottom, nil for any other.
+    /// Vision finds nothing in it as a whole. It is cut where a row of pixels is empty, so no line is cut in half.
+    static func parts(of url: URL) -> [CGImage]? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let a = info[kCGImagePropertyPixelWidth] as? Int, let b = info[kCGImagePropertyPixelHeight] as? Int,
+              min(a, b) > 0, max(a, b) > 4096, Double(max(a, b)) / Double(min(a, b)) >= 2.5,
+              // turned by EXIF: only what is shown upright and long
+              (info[kCGImagePropertyOrientation] as? Int ?? 1) > 4 ? a > b : b > a else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(Double(max(a, b)) * min(1, 1600 / Double(min(a, b)))),
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let w = image.width, h = image.height
+        let height = max(1600, w * 3 / 2, h / 30 + 1)
+        var result: [CGImage] = [], top = 0
+        while top < h {
+            var end = min(top + height, h)
+            if h - end < height / 4 { end = h }   // no small rest
+            if end < h { end = emptyRow(in: image, from: end - height / 3, to: end) }
+            guard let part = image.cropping(to: CGRect(x: 0, y: top, width: w, height: end - top)) else { return nil }
+            result.append(part)
+            top = end
+        }
+        return result
+    }
+
+    /// Middle of the highest gap without any content between two rows; without a gap, the most even row
+    static func emptyRow(in image: CGImage, from: Int, to: Int) -> Int {
+        let w = image.width, n = to - from
+        var px = [UInt8](repeating: 0, count: w * n)
+        guard let band = image.cropping(to: CGRect(x: 0, y: from, width: w, height: n)),
+              let ctx = CGContext(data: &px, width: w, height: n, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return to }
+        ctx.draw(band, in: CGRect(x: 0, y: 0, width: w, height: n))
+        // Changes from pixel to pixel: a border running down the page counts little, letters count a lot
+        let content = (0..<n).map { y -> Int in
+            var sum = 0
+            for x in 1..<w { let d = abs(Int(px[y * w + x]) - Int(px[y * w + x - 1])); if d > 12 { sum += d } }
+            return sum
+        }
+        let limit = content.min()! * 5 / 4 + 40
+        var best = (length: 0, middle: n - 1), start: Int?
+        for y in 0...n {
+            if y < n, content[y] <= limit { start = start ?? y; continue }
+            if let s = start, y - s > best.length { best = (y - s, (s + y) / 2) }
+            start = nil
+        }
+        return from + max(best.middle, 1)
     }
 
     /// Image file to CGImage, large files downsampled (Vision gains nothing above about 4000 px)

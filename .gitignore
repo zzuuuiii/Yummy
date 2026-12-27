@@ -1,3 +1,4 @@
+build.noindex/
 local.sh
 *.dmg
 .DS_Store

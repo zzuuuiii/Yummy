@@ -1,0 +1,3 @@
+/* Action for Shortcuts, Spotlight and Siri */
+"Copy Text from Screen" = "Text vom Bildschirm kopieren";
+"Select an area of the screen. The text in it is copied and passed on to the next action." = "Wähle einen Bereich des Bildschirms aus. Der Text darin wird kopiert und an die nächste Aktion weitergegeben.";

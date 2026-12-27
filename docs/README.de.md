@@ -35,6 +35,7 @@
 - **Auch Bilder:** aus der Zwischenablage oder aus Dateien über „Öffnen mit“ im Finder.
 - **Stört nicht:** läuft im Hintergrund ohne Symbol in der Menüleiste und startet bei der Anmeldung. Öffnest du die App, erscheinen ihre Einstellungen.
 - Beliebiger Tastaturkurzbefehl, mehrere kurze Töne (und ein tiefer, wenn kein Text da ist), auf Wunsch ein Vorschaubild wie nach einem Bildschirmfoto.
+- **Kurzbefehle, Spotlight und Siri:** die Aktion „Text vom Bildschirm kopieren“.
 - `yummy://capture` und `yummy://clipboard` für Kurzbefehle, Raycast oder Alfred.
 
 Yummy erfindet keinen Text: Kann es etwas nicht sicher lesen, kopiert es nichts und spielt den tiefen Ton.
@@ -58,7 +59,7 @@ Den Bildschirm liest Yummy nur, wenn du einen Bereich auswählst. Die Erkennung 
 ./build.sh --no-install   # nur bauen, erzeugt auch Yummy.dmg
 ```
 
-Braucht Xcode 26 oder neuer. Ohne Zertifikat wird die App ad hoc signiert. Veröffentlichte Versionen werden auf GitHub gebaut und signiert (`.github/workflows/release.yml`). Die Töne erzeugt `App/Sounds/synth.py`.
+Braucht Xcode 26 oder neuer. Ohne Zertifikat wird die App ad hoc signiert. Veröffentlichte Versionen werden auf GitHub gebaut und signiert (`.github/workflows/release.yml`). Die Töne erzeugt `scripts/sounds.py`.
 
 ## Lizenz
 

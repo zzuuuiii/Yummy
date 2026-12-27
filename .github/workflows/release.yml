@@ -116,6 +116,10 @@ jobs:
             trap 'rm -f "$K"' EXIT
             printf %s "$SIGNING_KEYCHAIN" | base64 --decode > "$K"
             security unlock-keychain -p "" "$K"
+            # codesign on macOS 15 only finds the key in a keychain of the search list, and must not ask for permission
+            security list-keychains -d user -s "$K" $(security list-keychains -d user | tr -d '"')
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$K" > /dev/null
+            security find-identity "$K" | grep "$ID" || { echo "The certificate $ID is not in SIGNING_KEYCHAIN"; exit 1; }
             export SIGN_KEYCHAIN="$K" SIGN_IDENTITY="$ID"
           fi
           scripts/sign.sh "$B/$NAME.app"
